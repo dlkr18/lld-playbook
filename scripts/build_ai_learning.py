@@ -1233,7 +1233,8 @@ def build(units, labs):
   <div class="breadcrumbs"><a href="../index.html">Cheat Sheets</a><span>/</span> AI</div>
   <header class="page-header"><h1>AI / LLMs / <span>Agents</span></h1>
   <p class="subtitle">One map from first principles to a shipped agent. Work through the stages in order. Every topic is one page: a diagram at a glance, a step-by-step lesson with worked numbers and code, the quick reference, and questions to check yourself.</p>
-  <div class="stats"><span class="stat"><strong>{len(STAGES)}</strong> stages</span><span class="stat"><strong>{n_topics}</strong> topics</span></div></header>
+  <div class="stats"><span class="stat"><strong>{len(STAGES)}</strong> stages</span><span class="stat"><strong>{n_topics}</strong> topics</span></div>
+  <p class="subtitle" style="margin-top:12px"><a href="roadmaps.html"><strong>AI roadmaps →</strong></a> Roadmap A (24-week AI engineering) and Roadmap B (42-week comprehensive AI), with courses, lecture videos, papers and a progress tracker.</p></header>
   <div class="sub-grid">{stage_cards}
   </div></div><script src="../hub.js" defer></script>
 <script src="ai-progress.js" defer></script>
