@@ -1,0 +1,440 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Metrics Monitoring &amp; Alerting -- HLD Cheat Sheet</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="../sheet-shell.css">
+  <script src="../sheet-shell.js" defer></script>
+  <script>
+    /* light-first: only a stored 'dark' opts in */
+    (function(){try{if(localStorage.getItem("playbook-theme")==="dark")
+      document.documentElement.setAttribute("data-theme","dark");}catch(e){}})();
+  </script>
+</head>
+<body>
+
+<nav class="nav">
+  <h2>Metrics &amp; Alerting</h2>
+  <a href="index.html" style="color:var(--accent2);margin-bottom:16px;">&larr; All HLD Sheets</a>
+  <a href="#requirements"><span class="num">01</span> Requirements</a>
+  <a href="#coreentities"><span class="num">01a</span> Core Entities</a>
+  <a href="#api"><span class="num">01b</span> API Design</a>
+  <a href="#estimation"><span class="num">02</span> Estimation</a>
+  <a href="#whyhard"><span class="num">03</span> Why It's Hard</a>
+  <a href="#architecture"><span class="num">04</span> Architecture</a>
+  <a href="#collection"><span class="num">05</span> Collection: Pull vs Push</a>
+  <a href="#ingestion"><span class="num">06</span> Ingestion Pipeline</a>
+  <a href="#storage"><span class="num">07</span> Time-Series Storage</a>
+  <a href="#query"><span class="num">08</span> Query &amp; Downsampling</a>
+  <a href="#alerting"><span class="num">09</span> Alerting Pipeline</a>
+  <a href="#cardinality"><span class="num">10</span> Cardinality</a>
+  <a href="#reliability"><span class="num">11</span> Monitoring the Monitor</a>
+  <a href="#scaling"><span class="num">12</span> Scaling</a>
+  <a href="#edge"><span class="num">13</span> Edge Cases</a>
+  <a href="#realworld"><span class="num">14</span> Real-World</a>
+  <a href="#interview"><span class="num">15</span> Interview Q&amp;A</a>
+</nav>
+
+<div class="main">
+
+<div class="hero">
+  <h1>Metrics Monitoring &amp; Alerting <span>// HLD</span></h1>
+  <p>Collect numeric time series (CPU, latency, error rate, queue depth) from hundreds of thousands of hosts and services, store them cheaply for a year, serve dashboard queries in under a second, and page the right person within a minute when something breaks. The core ideas: a write-optimised <strong>time-series database</strong> with heavy compression, <strong>downsampling</strong> for long ranges, and an <strong>alerting pipeline</strong> that turns noisy rule results into a few useful pages. Covers Alex Xu Vol 2, chapter 5 and the HelloInterview metrics monitoring breakdown.</p>
+  <div class="tags">
+    <span class="tag">Time-Series DB</span>
+    <span class="tag blue">Gorilla Compression</span>
+    <span class="tag green">Pull vs Push</span>
+    <span class="tag pink">Alertmanager</span>
+    <span class="tag purple">Downsampling</span>
+    <span class="tag orange">Cardinality</span>
+  </div>
+</div>
+
+<div class="diagram">
+  <img src="img/metrics-monitoring-hld.png" alt="Metrics monitoring high-level design: services and service discovery feed collectors, which write to Kafka; ingesters and a stream aggregator write to a hot time-series database that compacts into a cold object store; a query service serves dashboards and a rule evaluator, which sends firing alerts to Alertmanager and on to PagerDuty, Slack and email">
+</div>
+<p class="diagram-caption">Whiteboard HLD. Collectors scrape targets found by service discovery and write samples to <strong>Kafka</strong>. Ingesters build compressed blocks in the <strong>hot TSDB</strong>; a stream aggregator writes rollups; old blocks move to an <strong>object store</strong>. The query service serves dashboards and the <strong>rule evaluator</strong>, whose firing alerts go through <strong>Alertmanager</strong> to people.</p>
+
+<section id="requirements">
+  <h2>01 &mdash; Requirements</h2>
+  <div class="card">
+    <h3>Functional</h3>
+    <ul>
+      <li><strong>Collect</strong> metrics from hosts, containers and services: counters, gauges, histograms, each with labels (<span class="inline-code">service="checkout", region="us-east", code="500"</span>)</li>
+      <li><strong>Query</strong> by metric name and label filters over a time range, with aggregation (sum, rate, p99) for dashboards</li>
+      <li><strong>Alert</strong> when a rule is true for a duration (<span class="inline-code">error rate &gt; 5% for 5m</span>), and notify via PagerDuty, Slack or email</li>
+      <li><strong>Manage alerts</strong>: deduplicate, group, silence during maintenance, route by team and severity, send "resolved"</li>
+      <li><strong>Retention</strong>: full resolution for recent data, downsampled data for up to a year</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3>Non-Functional</h3>
+    <ul>
+      <li><strong>Write-heavy</strong>: about 1M samples/s at steady state; writes must never block the services being monitored</li>
+      <li><strong>Fresh</strong>: a sample is queryable within ~10&ndash;30 s; an alert fires within ~1 minute of the condition</li>
+      <li><strong>Fast reads</strong>: dashboards over 1 hour in &lt; 1 s, over 30 days in a few seconds</li>
+      <li><strong>Availability over consistency</strong>: a few lost samples are fine, a missed page is not</li>
+      <li><strong>Cheap storage</strong>: compress heavily, tier old data to object storage</li>
+      <li><strong>Independent</strong>: alerting must keep working when the systems it watches (including the network and the database tier) are failing</li>
+    </ul>
+  </div>
+  <blockquote>Scope out logs and traces. They share ideas (ingestion, retention) but need different storage: inverted indexes for logs, span trees for traces. Say so in the first two minutes.</blockquote>
+</section>
+
+<section id="coreentities">
+  <h2>01a &mdash; Core Entities</h2>
+  <div class="card">
+    <table>
+      <tr><th>Entity</th><th>Key Fields</th><th>Notes</th></tr>
+      <tr><td><strong>Metric</strong></td><td>name, type (counter / gauge / histogram), unit, help</td><td>e.g. <span class="inline-code">http_requests_total</span>. Counters only go up; you query their <em>rate</em>.</td></tr>
+      <tr><td><strong>Series</strong></td><td>series_id = hash(name + sorted labels)</td><td>One unique label combination. The unit of storage, indexing and cost.</td></tr>
+      <tr><td><strong>Sample</strong></td><td>series_id, timestamp (ms), value (float64)</td><td>16 bytes raw; about 1.4 bytes compressed.</td></tr>
+      <tr><td><strong>Target</strong></td><td>address, job, labels, scrape interval</td><td>Something to scrape, found by service discovery.</td></tr>
+      <tr><td><strong>Block</strong></td><td>time range, series chunks, label index, tombstones</td><td>Immutable 2-hour (later compacted) file set.</td></tr>
+      <tr><td><strong>Rollup</strong></td><td>series_id, bucket (5m / 1h), min, max, sum, count</td><td>Downsampled data for long-range queries.</td></tr>
+      <tr><td><strong>Alert rule</strong></td><td>expr, for (duration), labels (severity, team), annotations</td><td>Evaluated on a schedule against the query service.</td></tr>
+      <tr><td><strong>Alert</strong></td><td>fingerprint (hash of labels), state, starts_at, ends_at</td><td>One per series that matches the rule; inactive &rarr; pending &rarr; firing &rarr; resolved.</td></tr>
+      <tr><td><strong>Silence / route</strong></td><td>label matchers, start, end, receiver</td><td>Who gets which alert, and what to suppress.</td></tr>
+    </table>
+  </div>
+</section>
+
+<section id="api">
+  <h2>01b &mdash; API Design</h2>
+  <div class="card">
+    <h3>Write path</h3>
+    <pre>GET  http://&lt;target&gt;:9100/metrics              pull: collector scrapes this text endpoint
+     -&gt; http_requests_total{service="checkout",code="500"} 1027 1764670000000
+
+POST /api/v1/write                              push: agents send batches (protobuf, snappy)
+     body: [{labels: {...}, samples: [[ts, value], ...]}, ...]
+     -&gt; 204</pre>
+
+    <h3>Read path</h3>
+    <pre>GET  /api/v1/query_range?query=sum by (service)(rate(http_requests_total{code=~"5.."}[5m]))
+                        &amp;start=...&amp;end=...&amp;step=30s
+     -&gt; [{metric: {service: "checkout"}, values: [[ts, v], ...]}, ...]
+GET  /api/v1/series?match[]=up{job="api"}        which series exist
+GET  /api/v1/labels, /api/v1/label/{name}/values  for dashboard dropdowns</pre>
+
+    <h3>Alerting control plane</h3>
+    <pre>PUT    /rules/{group}            body: [{alert, expr, for, labels, annotations}]
+POST   /alertmanager/api/v2/alerts      evaluator -&gt; Alertmanager (re-sent every eval)
+POST   /alertmanager/api/v2/silences    { matchers, startsAt, endsAt, createdBy, comment }</pre>
+
+    <blockquote>The non-obvious contract: samples are append-only and idempotent by (series, timestamp), so a retried batch is harmless. The evaluator re-sends firing alerts on every evaluation, and Alertmanager treats an alert as resolved when it stops hearing about it. That makes the evaluator stateless towards Alertmanager.</blockquote>
+  </div>
+</section>
+
+<section id="estimation">
+  <h2>02 &mdash; Estimation</h2>
+  <div class="card"><pre>Fleet:                 100,000 hosts / pods
+Series per target:     ~100 metrics x labels      -&gt; 10M active series
+Scrape interval:       10 s                        -&gt; 1M samples/s ingest
+Raw sample:            8 B timestamp + 8 B value   = 16 B
+Compressed:            ~1.4 B / sample (Gorilla)   -&gt; ~1.4 MB/s, ~120 GB/day
+Hot tier (15 days):    ~1.8 TB, x3 replicas        -&gt; ~5.4 TB on SSD
+1 year at 10 s:        ~44 TB                      -&gt; too much to scan for a year-long chart
+1 year at 5 m rollups: 30x fewer points, 4 aggregates each -&gt; ~6 TB in object storage
+
+Head block memory:     10M series x ~3-4 KB (labels, index, open chunk) -&gt; ~35 GB across ingesters
+Alert rules:           50,000 rules / 30 s         -&gt; ~1,700 rule queries/s
+Dashboards:            ~500 viewers, 20 panels, 30 s refresh -&gt; ~330 queries/s</pre></div>
+  <blockquote>The numbers say: writes are constant and huge, each one tiny; reads are few but each scans many points. Compression and pre-aggregation matter more than raw disk speed, and the memory cost is per <em>series</em>, not per sample.</blockquote>
+</section>
+
+<section id="whyhard">
+  <h2>03 &mdash; Why It's Hard</h2>
+  <div class="card">
+    <p>A million tiny writes a second never stops, and a general-purpose database (B-tree updates, row overhead of 50+ bytes for a 16-byte sample) collapses under it. Queries look at the same data the other way round: one panel reads thousands of series over hours, so storage has to be <strong>append-friendly and scan-friendly</strong> at once. Every new label value creates a new series, so one careless label (user ID, request ID) can multiply memory by 1,000&times; overnight. Alerting is the part that actually matters, and it has to work exactly when everything else is broken: the network is flaky, the database is overloaded, and 500 pods fail at once. A naive design either pages nobody or pages everyone 500 times.</p>
+  </div>
+</section>
+
+<section id="architecture">
+  <h2>04 &mdash; Architecture</h2>
+  <div class="card"><pre>Targets (/metrics) &lt;-- Collectors (scrape every 10-15 s) &lt;-- Service discovery (k8s, Consul)
+Agents (push)      --&gt; Collectors / gateway
+                              |
+                              v
+                     Kafka (partitioned by series hash)
+                       |                       |
+                       v                       v
+            Ingesters (WAL + head)     Stream aggregator (1m, 1h rollups)
+                       |                       |
+                       v                       v
+            TSDB hot tier (2h blocks, sharded) --compaction--&gt; Object store (blocks, rollups)
+                       |                                           |
+                       +-------------------+-----------------------+
+                                           v
+                     Query service (PromQL, fan-out, result cache)
+                       |                         |
+                       v                         v
+                  Dashboards               Rule evaluator --&gt; Alertmanager --&gt; PagerDuty / Slack / email</pre></div>
+  <div class="tile-grid">
+    <div class="tile"><h3>Collectors</h3><p>Scrape targets on a schedule (pull) or accept batches from agents (push). Stateless apart from their target assignment; relabel and drop unwanted series early.</p></div>
+    <div class="tile"><h3>Kafka</h3><p>Buffer between bursty collection and steady ingestion. Lets ingesters restart or fall behind without losing data, and feeds the stream aggregator from the same stream.</p></div>
+    <div class="tile"><h3>Ingesters</h3><p>Own a set of series. Append to a WAL, keep the last ~2 hours in memory (the "head"), then flush immutable compressed blocks.</p></div>
+    <div class="tile"><h3>TSDB + object store</h3><p>Recent blocks on local SSD for fast queries; compacted and downsampled blocks in S3/GCS for cheap long retention.</p></div>
+    <div class="tile"><h3>Query service</h3><p>Parses PromQL, finds matching series through the label index, fans out to ingesters and stores, merges, and caches results by time-aligned step.</p></div>
+    <div class="tile"><h3>Rule evaluator + Alertmanager</h3><p>Evaluates alert rules every 30 s and tracks pending/firing state; Alertmanager deduplicates, groups, silences and routes notifications.</p></div>
+  </div>
+  <blockquote>Related primers: <a href="../concepts/observability.html">Observability</a>, <a href="../tech/kafka.html">Kafka deep dive</a>, <a href="../concepts/sharding-partitioning.html">Sharding</a>, <a href="ad-click-aggregator.html">Ad click aggregator</a> (same streaming-rollup shape).</blockquote>
+</section>
+
+<section id="collection">
+  <h2>05 &mdash; Collection: Pull vs Push</h2>
+  <div class="card">
+    <table>
+      <tr><th></th><th>Pull (Prometheus)</th><th>Push (StatsD, Datadog agent, OTLP)</th></tr>
+      <tr><td><strong>Who initiates</strong></td><td>Collector scrapes <span class="inline-code">/metrics</span> on each target</td><td>Agent or app sends batches to an endpoint</td></tr>
+      <tr><td><strong>Health signal</strong></td><td>Free: a failed scrape sets <span class="inline-code">up=0</span></td><td>Silence is ambiguous: dead, or just quiet?</td></tr>
+      <tr><td><strong>Needs</strong></td><td>Service discovery; network path to every target</td><td>A stable endpoint behind a load balancer</td></tr>
+      <tr><td><strong>Short-lived jobs</strong></td><td>Miss them (job ends before a scrape); use a push gateway</td><td>Natural fit</td></tr>
+      <tr><td><strong>Rate control</strong></td><td>Collector controls load</td><td>Clients can flood you; need quotas and backpressure</td></tr>
+      <tr><td><strong>Firewalls / NAT</strong></td><td>Hard across networks</td><td>Easy: outbound connections only</td></tr>
+    </table>
+    <ul>
+      <li><strong>Interview answer</strong>: pull inside your own clusters (simple, built-in liveness), push for edge devices, serverless and batch jobs. Both land in the same pipeline.</li>
+      <li><strong>Scaling pull</strong>: shard targets across collectors with consistent hashing on the target address; each collector scrapes ~10k targets.</li>
+      <li><strong>Client side</strong>: the library keeps counters in memory, so a scrape is a cheap read; histograms pre-bucket latencies so the server can compute percentiles.</li>
+    </ul>
+  </div>
+</section>
+
+<section id="ingestion">
+  <h2>06 &mdash; Ingestion Pipeline</h2>
+  <div class="card">
+    <div class="flow">
+      <div class="step" data-num="1"><span class="label">Collect</span><span class="detail">Scrape or receive a batch; add target labels; drop or relabel series that break the rules (cardinality limits).</span></div>
+      <div class="step" data-num="2"><span class="label">Kafka</span><span class="detail">Write to a topic partitioned by hash(series_id), so all samples of a series stay ordered on one partition.</span></div>
+      <div class="step" data-num="3"><span class="label">Ingester</span><span class="detail">Consumes its partitions, appends to the WAL, and adds the sample to the series' open in-memory chunk. Commits the Kafka offset after the WAL write.</span></div>
+      <div class="step" data-num="4"><span class="label">Flush</span><span class="detail">Every 2 hours, the head is cut into an immutable block (chunks + index) and uploaded; the WAL is truncated.</span></div>
+      <div class="step" data-num="5"><span class="label">Aggregate</span><span class="detail">In parallel, a stream job (Flink or similar) reads the same topic and writes 1-minute and 1-hour rollups per series and per common aggregation.</span></div>
+    </div>
+    <ul>
+      <li><strong>Why Kafka</strong>: absorbs bursts (deploys restart 10,000 pods at once), decouples collector and ingester failures, and lets you replay into a new storage backend.</li>
+      <li><strong>Replication</strong>: either 3 ingesters consume the same series (Cortex/Mimir style, quorum writes) or rely on Kafka retention to rebuild a dead ingester.</li>
+      <li><strong>Out-of-order samples</strong>: reject or allow a small window (e.g. 10 minutes); the chunk encoding assumes increasing timestamps.</li>
+    </ul>
+  </div>
+</section>
+
+<section id="storage">
+  <h2>07 &mdash; Time-Series Storage</h2>
+
+  <div class="diagram">
+    <img src="img/metrics-monitoring-storage-zoom.png" alt="TSDB storage: incoming samples go to a write-ahead log and an in-memory head block; timestamps are delta-of-delta encoded and values XOR encoded into an immutable 2-hour block with an inverted label index, which is then compacted, downsampled and deleted at the end of retention">
+  </div>
+  <p class="diagram-caption">Zoom on storage. Samples hit a <strong>WAL</strong> for durability and an in-memory <strong>head</strong>. Timestamps compress with delta-of-delta and values with XOR, so a 2-hour chunk costs about 1.4 bytes per sample. Blocks are immutable, then <strong>compacted</strong>, <strong>downsampled</strong> and finally deleted.</p>
+
+  <div class="card">
+    <h3>Why not Postgres or Cassandra as-is?</h3>
+    <p>One row per sample costs 30&ndash;60 bytes of overhead for 16 bytes of data, and B-tree inserts at 1M/s burn disk and CPU. Cassandra handles the writes but stores samples individually and compresses them poorly. A TSDB groups samples per series into chunks and compresses them together, which is where the 10&times; saving comes from.</p>
+
+    <h3>Gorilla compression (Facebook, 2015)</h3>
+    <table>
+      <tr><th>Field</th><th>Trick</th><th>Why it works</th></tr>
+      <tr><td><strong>Timestamps</strong></td><td>Store the delta of deltas</td><td>Scrapes are regular: 10 s, 10 s, 10 s gives delta-of-delta 0, which is stored in <strong>1 bit</strong>.</td></tr>
+      <tr><td><strong>Values</strong></td><td>XOR with the previous value; store only the meaningful bits</td><td>Consecutive values are close or equal; identical values cost 1 bit.</td></tr>
+    </table>
+    <p>Result: about 1.37 bytes per sample instead of 16. Decoding is sequential, which is fine because queries read whole time ranges.</p>
+
+    <h3>Block layout</h3>
+    <ul>
+      <li><strong>Head</strong>: last ~2 hours in memory, one open chunk per series, protected by the WAL.</li>
+      <li><strong>Block</strong>: immutable directory for a time range: compressed chunks, an <strong>inverted index</strong> (<span class="inline-code">label=value &rarr; sorted series ids</span>, called postings), and tombstones for deletes.</li>
+      <li><strong>Query</strong>: intersect postings lists for each label matcher, then read only those series' chunks in the time range.</li>
+      <li><strong>Compaction</strong>: merge 2 h blocks into 12 h and then multi-day blocks, so a query opens fewer files and the index deduplicates.</li>
+    </ul>
+  </div>
+</section>
+
+<section id="query">
+  <h2>08 &mdash; Query &amp; Downsampling</h2>
+  <div class="card">
+    <ul>
+      <li><strong>Fan-out</strong>: the query frontend splits a 7-day query into daily sub-queries, runs them in parallel against ingesters (recent) and store gateways (old blocks), then merges.</li>
+      <li><strong>Step alignment + cache</strong>: align start/end to the step so repeated dashboard refreshes reuse cached results; only the newest slice is recomputed.</li>
+      <li><strong>Downsampling</strong>: keep raw 10 s data for ~15 days, 5-minute rollups for ~90 days, 1-hour rollups for a year. Store <span class="inline-code">min, max, sum, count</span> per bucket so average, min and max stay correct.</li>
+      <li><strong>Pick resolution by range</strong>: a 1-year chart needs ~500 points, so read 1 h rollups, never raw samples.</li>
+      <li><strong>Percentiles</strong>: you cannot average p99s. Store histogram buckets (or a sketch such as t-digest / DDSketch) and compute the percentile at query time.</li>
+      <li><strong>Recording rules</strong>: pre-compute expensive, frequently used expressions (per-service error rate) every 30 s as new series, so dashboards and alerts read one series instead of thousands.</li>
+      <li><strong>Limits</strong>: cap series per query and samples per query; reject or sample an accidental "all series for a year" query before it takes down the store.</li>
+    </ul>
+  </div>
+</section>
+
+<section id="alerting">
+  <h2>09 &mdash; Alerting Pipeline</h2>
+
+  <div class="diagram">
+    <img src="img/metrics-monitoring-alerting-zoom.png" alt="Alerting flow: an alert rule is evaluated every 30 seconds; per-series state moves from inactive to pending to firing; firing alerts go to a 3-replica Alertmanager cluster that deduplicates, groups, applies silences and inhibitions, and routes by severity to PagerDuty, Slack or email">
+  </div>
+  <p class="diagram-caption">Zoom on alerting. The evaluator keeps per-series state, and the <span class="inline-code">for</span> duration stops short spikes from paging. <strong>Alertmanager</strong> then deduplicates replicas, <strong>groups</strong> related alerts into one notification, applies silences and inhibition, and <strong>routes</strong> by severity and team.</p>
+
+  <div class="card">
+    <h3>Rule evaluation</h3>
+    <pre>alert: CheckoutHighErrorRate
+expr:  sum(rate(http_requests_total{service="checkout",code=~"5.."}[5m]))
+     / sum(rate(http_requests_total{service="checkout"}[5m])) &gt; 0.05
+for:   5m
+labels:      { severity: page, team: payments }
+annotations: { summary: "Checkout 5xx above 5%", runbook: "https://..." }</pre>
+    <ul>
+      <li><strong>State machine</strong>: inactive &rarr; <strong>pending</strong> (true, waiting out <span class="inline-code">for</span>) &rarr; <strong>firing</strong> &rarr; resolved. Pending absorbs one-scrape blips.</li>
+      <li><strong>Where to evaluate</strong>: close to the data (inside each Prometheus, or a ruler reading ingesters directly), not through the same dashboard query path that may be overloaded.</li>
+      <li><strong>Sharding rules</strong>: assign rule groups to evaluators by hash; each group is evaluated by exactly one evaluator (or two, with dedup downstream).</li>
+    </ul>
+
+    <h3>Alertmanager</h3>
+    <table>
+      <tr><th>Step</th><th>What it does</th><th>Why</th></tr>
+      <tr><td><strong>Dedup</strong></td><td>Same fingerprint from two evaluators &rarr; one alert</td><td>HA evaluators would otherwise double-page.</td></tr>
+      <tr><td><strong>Group</strong></td><td>Batch by <span class="inline-code">alertname, service, region</span>; wait <span class="inline-code">group_wait</span> (30 s) before the first message</td><td>200 failing pods become one page listing 200 instances.</td></tr>
+      <tr><td><strong>Inhibit</strong></td><td>If "region down" fires, suppress per-service alerts in that region</td><td>Page the cause once, not every symptom.</td></tr>
+      <tr><td><strong>Silence</strong></td><td>Label matchers with an expiry</td><td>Planned maintenance, known issues.</td></tr>
+      <tr><td><strong>Route</strong></td><td>Tree of matchers &rarr; receiver; <span class="inline-code">repeat_interval</span> 4 h</td><td><span class="inline-code">severity=page</span> to PagerDuty, <span class="inline-code">ticket</span> to Slack.</td></tr>
+    </table>
+    <p>Alertmanager runs as 3 replicas that gossip notification logs and silences, so any replica can send and they don't all send the same page. It is deliberately AP: during a partition you may get a duplicate page, never a missed one.</p>
+    <blockquote>Good alerting practice: page on symptoms users feel (SLO burn rate, error rate, latency), not on causes (CPU 90%). Every page needs a runbook link and must need a human action. Multi-window burn-rate alerts (fast: 2% of the monthly budget in 1 h; slow: 5% in 6 h) catch both sudden and slow failures with few false pages.</blockquote>
+  </div>
+</section>
+
+<section id="cardinality">
+  <h2>10 &mdash; Cardinality</h2>
+  <div class="card">
+    <p><strong>Series count = product of the distinct values of every label.</strong> <span class="inline-code">http_requests_total</span> with 50 endpoints &times; 5 status codes &times; 3 methods &times; 2,000 pods = 1.5M series from one metric. Add <span class="inline-code">user_id</span> and it's unbounded.</p>
+    <ul>
+      <li><strong>Why it hurts</strong>: memory per active series in the head (~3&ndash;4 KB), index size, and query fan-out all scale with series, not samples.</li>
+      <li><strong>Prevention</strong>: never use unbounded values (user IDs, request IDs, full URLs, error messages) as labels; put those in logs or traces.</li>
+      <li><strong>Enforcement</strong>: per-tenant and per-metric series limits at the collector; reject new series over the limit and alert the owning team.</li>
+      <li><strong>Visibility</strong>: a "top metrics by series count" dashboard and a weekly report; cardinality creeps in one deploy at a time.</li>
+      <li><strong>Churn</strong>: pods that restart get new pod labels, so old series go stale while new ones appear. Short head windows and stale-series cleanup keep memory flat.</li>
+    </ul>
+  </div>
+</section>
+
+<section id="reliability">
+  <h2>11 &mdash; Monitoring the Monitor</h2>
+  <div class="card">
+    <ul>
+      <li><strong>Meta-monitoring</strong>: a small, separate stack (different cluster, ideally different region) scrapes the main monitoring system and alerts if ingestion lag, rule evaluation failures or Alertmanager errors rise.</li>
+      <li><strong>Dead man's switch</strong>: an alert that always fires (<span class="inline-code">vector(1)</span>) and is sent to an external service. If the external service stops hearing it, the whole alerting path is broken, and it pages you.</li>
+      <li><strong>Independence</strong>: the alerting path must not depend on the systems it alerts about. No shared database, no shared Kafka for page-level alerts if you can avoid it; keep a minimal local Prometheus + Alertmanager per cluster for critical rules.</li>
+      <li><strong>Graceful loss</strong>: losing a minute of samples is acceptable. A gap is visible on graphs and rules use <span class="inline-code">rate()</span> over windows, so short gaps don't trigger false alerts.</li>
+      <li><strong>Absent data</strong>: write <span class="inline-code">absent(up{job="checkout"})</span> rules, because "no data" is often the worst failure and a threshold rule never fires on it.</li>
+    </ul>
+  </div>
+</section>
+
+<section id="scaling">
+  <h2>12 &mdash; Scaling</h2>
+  <div class="card">
+    <table>
+      <tr><th>Stage</th><th>What changes</th></tr>
+      <tr><td><strong>1&times;</strong> (one cluster, ~1M series)</td><td>A single Prometheus per cluster with local TSDB, its own rules and an HA pair of Alertmanagers. Grafana on top. Federation for a few global views.</td></tr>
+      <tr><td><strong>10&times;</strong> (~10M series)</td><td>Remote-write to a horizontally scaled backend (Thanos, Cortex/Mimir, VictoriaMetrics): sharded ingesters with replication, blocks in object storage, a query frontend with caching and splitting.</td></tr>
+      <tr><td><strong>100&times;</strong> (~100M+ series, multi-region)</td><td>Kafka in front of ingestion; per-region stacks with global query federation; strict per-tenant limits; aggressive downsampling and recording rules; rule evaluation sharded across many rulers.</td></tr>
+    </table>
+    <ul>
+      <li>Shard ingesters by series hash with consistent hashing (a hash ring), replication factor 3, quorum 2 writes</li>
+      <li>Keep queries local to a region by default; cross-region queries go through a global query layer and are slower</li>
+      <li>Store gateways cache block indexes so old-data queries don't download whole blocks from S3</li>
+    </ul>
+  </div>
+</section>
+
+<section id="edge">
+  <h2>13 &mdash; Edge Cases</h2>
+  <div class="card">
+    <ul>
+      <li><strong>Deploy storm</strong> &mdash; 10,000 pods restart: a burst of new series and a gap in old ones. Kafka buffers the burst; series limits stop a bad deploy from exploding memory.</li>
+      <li><strong>Counter resets</strong> &mdash; a process restarts and its counter drops to 0. <span class="inline-code">rate()</span> must treat a drop as a reset, not a negative rate.</li>
+      <li><strong>Clock skew</strong> &mdash; pull uses the collector's clock, avoiding most skew; push needs bounded out-of-order acceptance.</li>
+      <li><strong>Network partition to a cluster</strong> &mdash; central scrapes fail and <span class="inline-code">up=0</span> fires for everything. Inhibit per-target alerts with one "cluster unreachable" alert, and keep the in-cluster alerting stack running.</li>
+      <li><strong>Flapping</strong> &mdash; a value hovering at the threshold. Use <span class="inline-code">for</span>, hysteresis (fire above 5%, resolve below 4%) and longer rate windows.</li>
+      <li><strong>Alert storm</strong> &mdash; a shared dependency fails and 300 rules fire. Grouping plus inhibition turns it into one or two pages.</li>
+      <li><strong>Huge query</strong> &mdash; someone charts every series for a year. Query limits, time splitting and rollups protect the store.</li>
+      <li><strong>Ingester crash</strong> &mdash; replay the WAL (or Kafka from the last committed offset); replicas serve reads meanwhile.</li>
+      <li><strong>Notification provider down</strong> &mdash; PagerDuty or Slack outage. Configure a fallback receiver (SMS, second provider) for <span class="inline-code">severity=page</span>.</li>
+    </ul>
+  </div>
+</section>
+
+<section id="realworld">
+  <h2>14 &mdash; Real-World Equivalents</h2>
+  <div class="card"><table>
+    <tr><th>System</th><th>Notes</th></tr>
+    <tr><td><strong>Prometheus + Alertmanager</strong></td><td>Pull-based, local TSDB with 2-hour blocks and Gorilla-style chunks, PromQL, HA Alertmanager with gossip. The reference design for this problem.</td></tr>
+    <tr><td><strong>Thanos / Cortex / Grafana Mimir</strong></td><td>Make Prometheus horizontally scalable: remote-write ingesters on a hash ring, blocks in object storage, query frontends, sharded rulers.</td></tr>
+    <tr><td><strong>VictoriaMetrics, M3 (Uber), InfluxDB</strong></td><td>Alternative TSDBs; M3 was built for Uber's billions of series with aggregation in the ingest path.</td></tr>
+    <tr><td><strong>Facebook Gorilla / ODS</strong></td><td>The in-memory TSDB paper that introduced delta-of-delta and XOR compression (about 1.37 bytes per sample).</td></tr>
+    <tr><td><strong>Google Monarch</strong></td><td>Planet-scale, in-memory, regionally sharded TSDB behind Google's monitoring, with push-down aggregation (VLDB 2020 paper).</td></tr>
+    <tr><td><strong>Datadog, New Relic, CloudWatch</strong></td><td>Hosted, push-based agents; per-custom-metric pricing is a direct consequence of cardinality cost.</td></tr>
+    <tr><td><strong>PagerDuty, Opsgenie</strong></td><td>Notification and on-call layer: schedules, escalation, acknowledgement.</td></tr>
+  </table></div>
+  <div class="card">
+    <h3>Study this design from</h3>
+    <ul>
+      <li>HelloInterview: Metrics Monitoring breakdown, and the time-series databases deep dive</li>
+      <li>Alex Xu, <em>System Design Interview</em> Vol 2, chapter 5 (Metrics Monitoring and Alerting System)</li>
+      <li>Kleppmann, <em>DDIA</em> chapter 11 for the streaming side; the Gorilla paper (VLDB 2015) for compression</li>
+    </ul>
+  </div>
+</section>
+
+<section id="interview">
+  <h2>15 &mdash; Interview Q&amp;A</h2>
+
+  <details><summary>Pull or push, and why?</summary>
+  <div class="answer">Pull inside clusters you own: the collector controls load, a failed scrape is itself a health signal (<span class="inline-code">up=0</span>), and targets just expose a cheap text endpoint. Push for short-lived jobs, serverless, edge devices and anything behind NAT, through a gateway with quotas. Most large systems run both and merge them into one ingestion pipeline.</div></details>
+
+  <details><summary>Why not store metrics in MySQL or Cassandra?</summary>
+  <div class="answer">At 1M samples/s, row overhead (30&ndash;60 bytes for 16 bytes of data) and B-tree index maintenance dominate. A TSDB groups a series' samples into chunks and compresses them with delta-of-delta and XOR to ~1.4 bytes per sample, writes append-only, and indexes series (10M) rather than samples (billions per day). That is a 10&ndash;40&times; difference in disk and IO.</div></details>
+
+  <details><summary>Explain Gorilla compression in one minute.</summary>
+  <div class="answer">Timestamps arrive at a regular interval, so store the difference between consecutive deltas: usually 0, encoded in 1 bit. Values change slowly, so XOR each value with the previous one; equal values cost 1 bit and close values only store the few changed bits in the middle. Facebook measured about 1.37 bytes per sample, versus 16 raw.</div></details>
+
+  <details><summary>How do you serve a one-year dashboard quickly?</summary>
+  <div class="answer">Never scan raw data. Downsample into 5-minute and 1-hour rollups that keep min, max, sum and count, pick the resolution from the query range (a year needs ~500 points), split the query by time and run the pieces in parallel, and cache step-aligned results. Recording rules pre-compute the expensive aggregations the dashboard uses.</div></details>
+
+  <details><summary>What is cardinality and how do you control it?</summary>
+  <div class="answer">The number of unique label combinations, i.e. active series. Memory, index size and query cost scale with it. Ban unbounded labels (user, request or trace IDs, raw URLs), enforce per-metric and per-tenant series limits at ingestion, show a top-cardinality dashboard, and move high-cardinality detail to logs or traces.</div></details>
+
+  <details><summary>How do you avoid 500 pages when one dependency fails?</summary>
+  <div class="answer">Group by service and region so one notification lists all affected instances, use inhibition so a "database down" alert suppresses the downstream error alerts, alert on user-facing symptoms rather than each cause, and set a <span class="inline-code">for</span> duration so short blips never page. The result is one or two actionable pages with runbooks.</div></details>
+
+  <details><summary>How do you make alerting highly available without double-paging?</summary>
+  <div class="answer">Run two evaluators with identical rules and a 3-replica Alertmanager cluster. Both evaluators send to all Alertmanagers; alerts with the same label fingerprint are deduplicated, and replicas gossip which notifications were already sent. During a partition you might get a duplicate, which is acceptable; a missed page is not.</div></details>
+
+  <details><summary>How do you know the monitoring system itself is broken?</summary>
+  <div class="answer">A separate, small meta-monitoring stack in another cluster watches ingestion lag, rule evaluation errors and notification failures. A dead man's switch alert fires constantly to an external service, which pages if it stops arriving. And <span class="inline-code">absent()</span> rules catch targets that silently stopped reporting.</div></details>
+
+  <details><summary>How do you compute p99 latency across 200 pods?</summary>
+  <div class="answer">Not by averaging each pod's p99, which is mathematically meaningless. Each pod exports a histogram (bucket counters); sum the buckets across pods per time window and compute the quantile from the merged histogram. Alternatives are mergeable sketches like t-digest or DDSketch. Bucket boundaries decide accuracy, so put them near your SLO threshold.</div></details>
+
+  <details><summary>Why put Kafka between collectors and storage?</summary>
+  <div class="answer">It absorbs bursts (mass restarts, catch-up after an outage), decouples collector and ingester failures, lets ingesters replay from an offset after a crash, and feeds a stream aggregator and other consumers (anomaly detection, a new backend during migration) from the same data. The cost is another system to run and a few seconds of extra latency.</div></details>
+
+  <details><summary>How would you shard the time-series database?</summary>
+  <div class="answer">By series id (hash of metric name and labels) on a consistent-hash ring, replication factor 3 with quorum writes, so writes spread evenly and a series' samples stay together. Queries first resolve matching series through the label index, then fan out to the shards holding them. Time is the second dimension: recent blocks live on ingesters, older blocks in object storage behind store gateways.</div></details>
+
+  <details><summary>What should page a human, and what shouldn't?</summary>
+  <div class="answer">Page only when users are affected now or soon and a human must act: SLO burn rate, error rate, latency, data loss risk, capacity about to run out. Everything else (one pod restarting, CPU at 85%) goes to a ticket or Slack. Every page needs a runbook link and an owner; review noisy alerts weekly and delete the ones nobody acts on.</div></details>
+</section>
+
+</div>
+
+<!-- markup only; sheet-shell.js wires the behaviour -->
+<div id="lightbox" role="dialog" aria-hidden="true">
+  <span class="lb-close" aria-label="Close">&times;</span>
+  <img alt="">
+  <div class="lb-cap"></div>
+</div>
+
+</body>
+</html>
